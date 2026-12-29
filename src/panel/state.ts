@@ -61,6 +61,8 @@ export interface PanelState {
   editSessions: EditSyncSession[]
   uploadAlerts: UploadAlertItem[]
   portForwards: PortForwardRuntime[]
+  lastLocalDownloadDir: string | null
+  lastLocalUploadDir: string | null
 }
 
 export function createInitialState(): PanelState {
@@ -97,7 +99,9 @@ export function createInitialState(): PanelState {
     transfers: [],
     editSessions: [],
     uploadAlerts: [],
-    portForwards: []
+    portForwards: [],
+    lastLocalDownloadDir: null,
+    lastLocalUploadDir: null
   }
 }
 

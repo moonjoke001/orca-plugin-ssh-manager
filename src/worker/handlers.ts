@@ -6,7 +6,13 @@ import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { toJson } from '../shared/format.ts'
 import type { BootstrapState, PortForwardConfig, SshServerInput } from '../shared/types.ts'
 import { EditSyncManager, type EditSyncOptions } from './edit-sync.ts'
-import { defaultDownloadDirectory, defaultLocalDialogAdapter, type LocalDialogAdapter } from './local-dialogs.ts'
+import {
+  defaultDownloadDirectory,
+  defaultLocalDialogAdapter,
+  expandLocalPath,
+  validateLocalPathInput,
+  type LocalDialogAdapter
+} from './local-dialogs.ts'
 import { SftpManager } from './sftp-manager.ts'
 import { scanLocalSshConfig } from './ssh-config-parser.ts'
 import { SshSessionManager, type SshManagerOptions } from './ssh-manager.ts'
@@ -196,21 +202,43 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
     return { importedCount, skippedCount, servers: await store.listServers() }
   })
 
+  async function suggestedManualDownloadDir(): Promise<string> {
+    const settings = await store.getSettings()
+    if (settings.defaultDownloadDir && settings.defaultDownloadDir.trim()) {
+      return expandLocalPath(settings.defaultDownloadDir)
+    }
+    return path.join(os.homedir(), 'Downloads')
+  }
+
   // ---- Local OS Pickers ----
-  handle('local.pickFiles', async (input) =>
-    dialogs.pickFiles({ multiple: input?.multiple ?? true, title: input?.title })
-  )
-  handle('local.pickFolder', async (input) =>
-    dialogs.pickFolder({ title: input?.title })
-  )
+  handle('local.pickFiles', async (input) => {
+    const defaultDir = input?.defaultDir
+    const res = await dialogs.pickFiles({ multiple: input?.multiple ?? true, title: input?.title, defaultDir })
+    return { ...res, defaultDir: defaultDir || os.homedir() }
+  })
+  handle('local.pickFolder', async (input) => {
+    const defaultDir = input?.defaultDir ?? (await suggestedManualDownloadDir())
+    const res = await dialogs.pickFolder({ title: input?.title, defaultDir })
+    return { ...res, defaultDir }
+  })
   handle('local.pickKeyFile', async () => {
+    const defaultDir = path.join(os.homedir(), '.ssh')
     const res = await dialogs.pickFiles({
       multiple: false,
       title: '选择 SSH 私钥文件',
-      defaultDir: path.join(os.homedir(), '.ssh')
+      defaultDir
     })
-    return { cancelled: res.cancelled, path: res.paths[0], error: res.error }
+    return {
+      cancelled: res.cancelled,
+      path: res.paths[0],
+      error: res.error,
+      fallbackRequired: res.fallbackRequired,
+      defaultDir
+    }
   })
+  handle('local.validatePath', async (input) =>
+    validateLocalPathInput(input.path, input.kind, input.requireWritable)
+  )
 
   // ---- Known Hosts & Prompts ----
   handle('knownHosts.remove', async ({ hostPort }) => ({
@@ -303,13 +331,22 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
   handle('sftp.uploadInlineFiles', async ({ sessionId, remoteDir, files }) => ({
     task: await sftp.uploadInlineFiles(sessionId, remoteDir, files)
   }))
-  handle('sftp.downloadToLocal', async ({ sessionId, remotePath, isDirectory, localDestDir, pickFolder }) => {
+  handle('sftp.downloadToLocal', async ({ sessionId, remotePath, isDirectory, localDestDir, pickFolder, requireExistingWritableDir }) => {
     let destDir = localDestDir
     if (!destDir && pickFolder) {
+      const defaultDir = await suggestedManualDownloadDir()
       const picked = await dialogs.pickFolder({
-        title: isDirectory ? '选择远程文件夹的本地保存目录' : '选择远程文件的本地保存目录'
+        title: isDirectory ? '选择远程文件夹的本地保存目录' : '选择远程文件的本地保存目录',
+        defaultDir
       })
-      if (picked.error) throw new Error('选择本地目录失败：' + picked.error)
+      if (picked.error || picked.fallbackRequired) {
+        return {
+          cancelled: false,
+          needsManualPath: true,
+          defaultDir,
+          error: picked.error
+        }
+      }
       if (picked.cancelled || !picked.path) {
         return { cancelled: true }
       }
@@ -318,6 +355,10 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
     if (!destDir) {
       const settings = await store.getSettings()
       destDir = defaultDownloadDirectory(settings.defaultDownloadDir)
+    } else if (requireExistingWritableDir) {
+      const check = await validateLocalPathInput(destDir, 'dir', true)
+      if (!check.ok) throw new Error(check.error || '本地目录不可用')
+      destDir = check.resolvedPath!
     }
     const task = await sftp.downloadToLocal(sessionId, remotePath, isDirectory, destDir)
     return { cancelled: false, task }
@@ -341,17 +382,29 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
     editSession: await editSync.retryUpload(editId)
   }))
   handle('edit.reopenLocal', async ({ editId }) => editSync.reopenLocal(editId))
-  handle('edit.saveLocalCopyTo', async ({ editId, destDir, pickFolder }) => {
+  handle('edit.saveLocalCopyTo', async ({ editId, destDir, pickFolder, requireExistingWritableDir }) => {
     let targetDir = destDir
     if (!targetDir && pickFolder) {
-      const picked = await dialogs.pickFolder({ title: '选择本地副本另存目录' })
-      if (picked.error) throw new Error('选择本地目录失败：' + picked.error)
+      const defaultDir = await suggestedManualDownloadDir()
+      const picked = await dialogs.pickFolder({ title: '选择本地副本另存目录', defaultDir })
+      if (picked.error || picked.fallbackRequired) {
+        return {
+          cancelled: false,
+          needsManualPath: true,
+          defaultDir,
+          error: picked.error
+        }
+      }
       if (picked.cancelled || !picked.path) return { cancelled: true }
       targetDir = picked.path
     }
     if (!targetDir) {
       const settings = await store.getSettings()
       targetDir = defaultDownloadDirectory(settings.defaultDownloadDir)
+    } else if (requireExistingWritableDir) {
+      const check = await validateLocalPathInput(targetDir, 'dir', true)
+      if (!check.ok) throw new Error(check.error || '本地目录不可用')
+      targetDir = check.resolvedPath!
     }
     const savedPath = await editSync.saveLocalCopyTo(editId, targetDir)
     return { cancelled: false, savedPath }

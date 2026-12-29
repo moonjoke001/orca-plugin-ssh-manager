@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync, appendFileSync, lstatSync, realpathSync } from 'node:fs'
+import { constants, existsSync, lstatSync, readdirSync, readFileSync, appendFileSync, realpathSync } from 'node:fs'
+import { access, lstat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -30,11 +31,13 @@ export interface LocalDialogAdapter {
     cancelled: boolean
     paths: string[]
     error?: string
+    fallbackRequired?: boolean
   }>
-  pickFolder(options?: { title?: string }): Promise<{
+  pickFolder(options?: { title?: string; defaultDir?: string }): Promise<{
     cancelled: boolean
     path?: string
     error?: string
+    fallbackRequired?: boolean
   }>
   openInEditor(options: {
     orca: OrcaWorkerApi
@@ -42,6 +45,287 @@ export interface LocalDialogAdapter {
     editorMode: EditorMode
     customEditorCommand?: string
   }): Promise<{ editorUsed: string; warning?: string }>
+}
+
+export interface LinuxDisplayProbeDeps {
+  platform?: NodeJS.Platform
+  uid?: number
+  readdir?: (dirPath: string) => string[]
+  lstat?: (targetPath: string) => { isDirectory(): boolean; isSocket(): boolean; uid?: number }
+  exists?: (targetPath: string) => boolean
+}
+
+export interface LinuxGuiEnvCandidate {
+  env: NodeJS.ProcessEnv
+  source: 'current' | 'probed-wayland' | 'probed-x11'
+}
+
+const DISPLAY_ERROR_RE =
+  /failed to open display|cannot open display|unable to init server|could not connect to (?:display|wayland)|no protocol specified|authorization required|gtk-warning[^\n]*display|cannot connect to x server/i
+
+function isUnavailableCode(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR' || code === 'ETIMEDOUT'
+}
+
+export function isDialogDisplayOrUnavailableError(err: unknown): boolean {
+  if (isUnavailableCode(err)) return true
+  const e = err as { code?: unknown; stderr?: unknown; message?: unknown } | null
+  if (typeof e?.code === 'number' && e.code !== 1) return true
+  const text = `${String(e?.stderr ?? '')}\n${String(e?.message ?? '')}`
+  return DISPLAY_ERROR_RE.test(text)
+}
+
+function isOwnedSocket(
+  targetPath: string,
+  uid: number | undefined,
+  lstatFn: NonNullable<LinuxDisplayProbeDeps['lstat']>
+): boolean {
+  try {
+    const st = lstatFn(targetPath)
+    return st.isSocket() && (uid === undefined || st.uid === undefined || st.uid === uid)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Probes desktop Wayland/X11 sockets only when the current Linux process lacks
+ * both DISPLAY and WAYLAND_DISPLAY (e.g. Orca's sanitized plugin worker env).
+ */
+export function buildLinuxGuiEnvCandidates(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  deps: LinuxDisplayProbeDeps = {}
+): LinuxGuiEnvCandidate[] {
+  const platform = deps.platform ?? process.platform
+  if (platform !== 'linux') return [{ env: { ...baseEnv }, source: 'current' }]
+
+  const hasWayland = Boolean(baseEnv.WAYLAND_DISPLAY?.trim())
+  const hasDisplay = Boolean(baseEnv.DISPLAY?.trim())
+  if (hasWayland || hasDisplay) {
+    return [{ env: { ...baseEnv }, source: 'current' }]
+  }
+
+  const uid = deps.uid !== undefined ? deps.uid : typeof process.getuid === 'function' ? process.getuid() : undefined
+  const readdirFn = deps.readdir ?? ((p) => readdirSync(p))
+  const lstatFn = deps.lstat ?? ((p) => lstatSync(p))
+  const existsFn = deps.exists ?? ((p) => existsSync(p))
+
+  let runtimeDir = baseEnv.XDG_RUNTIME_DIR?.trim() || ''
+  if (!runtimeDir && uid !== undefined) {
+    const candidateRuntime = `/run/user/${uid}`
+    try {
+      const st = lstatFn(candidateRuntime)
+      if (st.isDirectory() && (st.uid === undefined || st.uid === uid)) {
+        runtimeDir = candidateRuntime
+      }
+    } catch {
+      // ignore missing runtime dir
+    }
+  }
+
+  const candidates: LinuxGuiEnvCandidate[] = []
+
+  // Prefer direct Wayland sockets in XDG_RUNTIME_DIR (ignoring nested dirs like headless sway).
+  if (runtimeDir) {
+    try {
+      const waylandNames = readdirFn(runtimeDir)
+        .filter((name) => /^wayland-\d+$/.test(name))
+        .filter((name) => isOwnedSocket(path.join(runtimeDir, name), uid, lstatFn))
+        .sort((a, b) => {
+          const lockA = existsFn(path.join(runtimeDir, `${a}.lock`)) ? 0 : 1
+          const lockB = existsFn(path.join(runtimeDir, `${b}.lock`)) ? 0 : 1
+          if (lockA !== lockB) return lockA - lockB
+          return Number(a.slice('wayland-'.length)) - Number(b.slice('wayland-'.length))
+        })
+      for (const name of waylandNames) {
+        candidates.push({
+          env: { ...baseEnv, XDG_RUNTIME_DIR: runtimeDir, WAYLAND_DISPLAY: name },
+          source: 'probed-wayland'
+        })
+      }
+    } catch {
+      // ignore unreadable runtime dir
+    }
+  }
+
+  // Fallback to X11 sockets in /tmp/.X11-unix (ignore trailing '_' variants such as X1_).
+  try {
+    const x11Dir = '/tmp/.X11-unix'
+    const displays = readdirFn(x11Dir)
+      .filter((name) => /^X\d+$/.test(name))
+      .filter((name) => isOwnedSocket(path.join(x11Dir, name), uid, lstatFn))
+      .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
+    for (const name of displays) {
+      const env: NodeJS.ProcessEnv = { ...baseEnv, DISPLAY: `:${name.slice(1)}` }
+      if (runtimeDir && !env.XDG_RUNTIME_DIR?.trim()) env.XDG_RUNTIME_DIR = runtimeDir
+      candidates.push({ env, source: 'probed-x11' })
+    }
+  } catch {
+    // ignore missing X11 socket dir
+  }
+
+  return candidates.length > 0 ? candidates : [{ env: { ...baseEnv }, source: 'current' }]
+}
+
+export function resolveLinuxGuiEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  deps: LinuxDisplayProbeDeps = {}
+): NodeJS.ProcessEnv {
+  return buildLinuxGuiEnvCandidates(baseEnv, deps)[0].env
+}
+
+export type ExecFileRunner = (
+  file: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv }
+) => Promise<{ stdout: string; stderr?: string }>
+
+export interface LinuxPickerOptions {
+  kind: 'files' | 'folder'
+  multiple?: boolean
+  title: string
+  defaultDir?: string
+  env?: NodeJS.ProcessEnv
+  probeDeps?: LinuxDisplayProbeDeps
+  execFile?: ExecFileRunner
+}
+
+export async function runLinuxNativePicker(options: LinuxPickerOptions): Promise<{
+  cancelled: boolean
+  paths: string[]
+  error?: string
+  fallbackRequired?: boolean
+}> {
+  const execRunner: ExecFileRunner =
+    options.execFile ??
+    ((file, args, opts) => execFileAsync(file, args, { env: opts.env }) as Promise<{ stdout: string; stderr?: string }>)
+  const candidates = buildLinuxGuiEnvCandidates(options.env ?? process.env, options.probeDeps)
+  const expandedDir = options.defaultDir ? expandLocalPath(options.defaultDir) : ''
+  const dirExists = (() => {
+    if (!expandedDir) return false
+    try {
+      return lstatSync(expandedDir).isDirectory()
+    } catch {
+      return false
+    }
+  })()
+
+  const zenityArgs =
+    options.kind === 'folder'
+      ? [
+          '--file-selection',
+          '--directory',
+          `--title=${options.title}`,
+          ...(dirExists ? [`--filename=${expandedDir.endsWith('/') ? expandedDir : expandedDir + '/'}`] : [])
+        ]
+      : [
+          '--file-selection',
+          `--title=${options.title}`,
+          '--separator=\n',
+          ...(options.multiple ? ['--multiple'] : []),
+          ...(expandedDir ? [`--filename=${expandedDir.endsWith('/') ? expandedDir : expandedDir + '/'}`] : [])
+        ]
+
+  const startDir = dirExists ? expandedDir : os.homedir()
+  const kdialogArgs =
+    options.kind === 'folder'
+      ? ['--getexistingdirectory', startDir, '--title', options.title]
+      : options.multiple
+        ? ['--getopenfilename', startDir, '--multiple', '--separate-output', '--title', options.title]
+        : ['--getopenfilename', startDir, '--title', options.title]
+
+  const tools: { cmd: string; args: string[] }[] = [
+    { cmd: 'zenity', args: zenityArgs },
+    { cmd: 'kdialog', args: kdialogArgs }
+  ]
+
+  let lastError: string | undefined
+  let fallbackError: string | undefined
+  for (const tool of tools) {
+    let toolMissing = false
+    for (const candidate of candidates) {
+      try {
+        const { stdout } = await execRunner(tool.cmd, tool.args, { env: candidate.env })
+        const lines = stdout.split(/\r?\n/).filter(Boolean)
+        return { cancelled: lines.length === 0, paths: lines }
+      } catch (err) {
+        const code = (err as { code?: string | number } | null)?.code
+        const msg = err instanceof Error ? err.message : String(err)
+        if (code === 'ENOENT') {
+          fallbackError ??= msg
+          toolMissing = true
+          break
+        }
+        if (isDialogDisplayOrUnavailableError(err)) {
+          lastError = msg
+          continue
+        }
+        // Exit code 1 without display/system failure means the user cancelled the dialog.
+        if (code === 1 || /user canceled|cancelled|-128/i.test(msg)) {
+          return { cancelled: true, paths: [] }
+        }
+        lastError = msg
+        break
+      }
+    }
+    if (toolMissing) continue
+  }
+
+  return {
+    cancelled: true,
+    paths: [],
+    error: lastError || fallbackError || '未找到可用的图形文件选择对话框（zenity / kdialog）',
+    fallbackRequired: true
+  }
+}
+
+export async function validateLocalPathInput(
+  rawPath: string,
+  kind: 'dir' | 'file' | 'filesOrFolders',
+  requireWritable = false
+): Promise<{ ok: boolean; resolvedPath?: string; error?: string }> {
+  if (!rawPath || !rawPath.trim()) {
+    return { ok: false, error: '路径不能为空' }
+  }
+  if (/[\0\r\n]/.test(rawPath)) {
+    return { ok: false, error: '路径包含非法字符' }
+  }
+  const expanded = expandLocalPath(rawPath)
+  if (!path.isAbsolute(expanded)) {
+    return { ok: false, error: '请输入绝对路径或以 ~/ 开头的路径' }
+  }
+  const resolved = path.resolve(expanded)
+  let st
+  try {
+    st = await lstat(resolved)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return { ok: false, error: `${kind === 'dir' ? '目录' : '路径'}不存在：${resolved}` }
+    if (code === 'EACCES' || code === 'EPERM') return { ok: false, error: `无权访问路径：${resolved}` }
+    return { ok: false, error: `无法访问路径：${err instanceof Error ? err.message : String(err)}` }
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, error: `不支持符号链接路径：${resolved}` }
+  }
+  if (kind === 'dir') {
+    if (!st.isDirectory()) return { ok: false, error: `路径不是目录：${resolved}` }
+    if (requireWritable) {
+      try {
+        await access(resolved, constants.W_OK | constants.X_OK)
+      } catch {
+        return { ok: false, error: `目录不可写：${resolved}` }
+      }
+    }
+    return { ok: true, resolvedPath: resolved }
+  }
+  if (kind === 'file' && !st.isFile()) {
+    return { ok: false, error: `路径不是普通文件：${resolved}` }
+  }
+  if (kind === 'filesOrFolders' && !st.isFile() && !st.isDirectory()) {
+    return { ok: false, error: `路径既不是文件也不是目录：${resolved}` }
+  }
+  return { ok: true, resolvedPath: resolved }
 }
 
 /** Splits a command template string into argv tokens respecting quotes. */
@@ -75,7 +359,8 @@ function spawnDetached(command: string, args: string[]): Promise<void> {
     try {
       const child = spawn(command, args, {
         detached: true,
-        stdio: 'ignore'
+        stdio: 'ignore',
+        env: process.platform === 'linux' ? resolveLinuxGuiEnv(process.env) : process.env
       })
       let settled = false
       child.once('error', (err) => {
@@ -228,14 +513,12 @@ export const defaultLocalDialogAdapter: LocalDialogAdapter = {
       }
 
       if (process.platform === 'linux') {
-        const args = ['--file-selection', `--title=${title}`, '--separator=\n']
-        if (multiple) args.push('--multiple')
-        if (options.defaultDir) args.push(`--filename=${options.defaultDir}/`)
-        const { stdout } = await execFileAsync('zenity', args)
-        const paths = stdout
-          .split(/\r?\n/)
-          .filter(Boolean)
-        return { cancelled: paths.length === 0, paths }
+        return runLinuxNativePicker({
+          kind: 'files',
+          multiple,
+          title,
+          defaultDir: options.defaultDir
+        })
       }
 
       if (process.platform === 'win32') {
@@ -256,13 +539,13 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return { cancelled: paths.length === 0, paths }
       }
 
-      return { cancelled: true, paths: [], error: '当前系统不支持原生文件选择框' }
+      return { cancelled: true, paths: [], error: '当前系统不支持原生文件选择框', fallbackRequired: true }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/user canceled|cancelled|-128/i.test(msg)) {
         return { cancelled: true, paths: [] }
       }
-      return { cancelled: true, paths: [], error: msg }
+      return { cancelled: true, paths: [], error: msg, fallbackRequired: true }
     }
   },
 
@@ -277,9 +560,17 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
 
       if (process.platform === 'linux') {
-        const { stdout } = await execFileAsync('zenity', ['--file-selection', '--directory', `--title=${title}`])
-        const folder = stdout.replace(/\r?\n$/, '')
-        return { cancelled: !folder, path: folder || undefined }
+        const res = await runLinuxNativePicker({
+          kind: 'folder',
+          title,
+          defaultDir: options.defaultDir
+        })
+        return {
+          cancelled: res.cancelled,
+          path: res.paths[0],
+          error: res.error,
+          fallbackRequired: res.fallbackRequired
+        }
       }
 
       if (process.platform === 'win32') {
@@ -297,13 +588,13 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         return { cancelled: !folder, path: folder || undefined }
       }
 
-      return { cancelled: true, error: '当前系统不支持原生文件夹选择框' }
+      return { cancelled: true, error: '当前系统不支持原生文件夹选择框', fallbackRequired: true }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/user canceled|cancelled|-128/i.test(msg)) {
         return { cancelled: true }
       }
-      return { cancelled: true, error: msg }
+      return { cancelled: true, error: msg, fallbackRequired: true }
     }
   },
 

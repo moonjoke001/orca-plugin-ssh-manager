@@ -124,6 +124,167 @@ export function openConfirmModal(opts: {
   })
 }
 
+export interface LocalPathFallbackOptions {
+  title: string
+  mode: 'dir' | 'files' | 'folder'
+  defaultValue?: string
+  reason?: string
+  confirmText?: string
+  allowBrowserPicker?: boolean
+}
+
+export interface LocalPathFallbackResult {
+  paths: string[]
+  useBrowserPicker?: boolean
+}
+
+function summarizeDialogError(reason?: string): string {
+  if (!reason) return '未检测到可用的图形文件选择对话框'
+  const lastLine = reason.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || reason.trim()
+  return lastLine.length > 180 ? lastLine.slice(0, 177) + '…' : lastLine
+}
+
+export function openLocalPathFallbackModal(opts: LocalPathFallbackOptions): Promise<LocalPathFallbackResult | null> {
+  const isFiles = opts.mode === 'files'
+  const kind = opts.mode === 'dir' ? 'dir' : isFiles ? 'filesOrFolders' : 'dir'
+  const label =
+    opts.mode === 'dir'
+      ? '本地保存目录（支持 ~/ 开头，须已存在且可写）'
+      : isFiles
+        ? '本地文件路径（每行一个，支持 ~/ 开头）'
+        : '本地文件夹路径（支持 ~/ 开头）'
+  const placeholder = opts.mode === 'dir' ? '~/Downloads' : isFiles ? '~/Downloads/example.txt' : '~/Downloads/folder'
+  const reasonText = summarizeDialogError(opts.reason)
+
+  return new Promise((resolve) => {
+    let resolved = false
+    const finish = (val: LocalPathFallbackResult | null) => {
+      if (resolved) return
+      resolved = true
+      close()
+      resolve(val)
+    }
+    const { backdrop, close } = mountModal(
+      `
+      <div class="modal-header">
+        <span>${escapeHtml(opts.title)}</span>
+        <button class="btn btn-ghost btn-icon" data-modal-close>✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="callout warning">
+          <div>系统文件选择框不可用，已切换为手动路径输入。</div>
+          <div class="form-hint" style="margin-top:4px;word-break:break-word">${escapeHtml(reasonText)}</div>
+        </div>
+        <div class="form-row">
+          <label class="form-label">${escapeHtml(label)}</label>
+          ${
+            isFiles
+              ? `<textarea class="textarea" data-fallback-path placeholder="${escapeHtml(placeholder)}">${escapeHtml(opts.defaultValue || '')}</textarea>`
+              : `<input class="input" data-fallback-path value="${escapeHtml(opts.defaultValue || '')}" placeholder="${escapeHtml(placeholder)}" style="font-family:var(--font-mono)" />`
+          }
+          <div class="form-hint">${isFiles ? '可填写多个绝对路径或 ~/ 路径，按 Ctrl/⌘+Enter 确认。' : '输入目录路径后按 Enter 确认，提交前会校验目录存在且可写。'}</div>
+        </div>
+        <div class="callout danger" role="alert" data-fallback-err hidden></div>
+      </div>
+      <div class="modal-footer">
+        ${opts.allowBrowserPicker ? '<button class="btn" type="button" data-fallback-browser>改用浏览器选择</button>' : '<span></span>'}
+        <div class="modal-footer-right">
+          <button class="btn" type="button" data-modal-close>取消</button>
+          <button class="btn btn-primary" type="button" data-fallback-ok>${escapeHtml(opts.confirmText || '确认')}</button>
+        </div>
+      </div>
+      `,
+      {
+        onClose: () => {
+          if (!resolved) {
+            resolved = true
+            resolve(null)
+          }
+        }
+      }
+    )
+
+    const field = backdrop.querySelector<HTMLInputElement | HTMLTextAreaElement>('[data-fallback-path]')!
+    const okBtn = backdrop.querySelector<HTMLButtonElement>('[data-fallback-ok]')!
+    const errBox = backdrop.querySelector<HTMLDivElement>('[data-fallback-err]')!
+    field.focus()
+    if (field instanceof HTMLInputElement) field.select()
+
+    const showErr = (msg: string) => {
+      errBox.textContent = msg
+      errBox.hidden = false
+    }
+
+    const submit = async () => {
+      errBox.hidden = true
+      const rawPaths = isFiles
+        ? field.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+        : [field.value.trim()].filter(Boolean)
+      if (rawPaths.length === 0) {
+        showErr(opts.mode === 'dir' ? '请输入本地目录路径' : '请输入至少一个本地路径')
+        return
+      }
+      okBtn.disabled = true
+      try {
+        const resolvedPaths: string[] = []
+        for (const p of rawPaths) {
+          const check = await rpc('local.validatePath', {
+            path: p,
+            kind,
+            requireWritable: opts.mode === 'dir'
+          })
+          if (!check.ok || !check.resolvedPath) {
+            showErr(check.error || `路径不可用：${p}`)
+            return
+          }
+          resolvedPaths.push(check.resolvedPath)
+        }
+        finish({ paths: resolvedPaths })
+      } catch (err) {
+        showErr(err instanceof Error ? err.message : String(err))
+      } finally {
+        okBtn.disabled = false
+      }
+    }
+
+    okBtn.addEventListener('click', () => void submit())
+    backdrop.querySelector('[data-fallback-browser]')?.addEventListener('click', () => {
+      finish({ paths: [], useBrowserPicker: true })
+    })
+    field.addEventListener('keydown', (ev: Event) => {
+      const e = ev as KeyboardEvent
+      if (isFiles) {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault()
+          void submit()
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        void submit()
+      }
+    })
+  })
+}
+
+export function saveEditCopyWithFallback(state: PanelState, editId: string): Promise<void> {
+  return saveEditCopy(editId, {
+    defaultDir: state.lastLocalDownloadDir || state.settings.defaultDownloadDir || '~/Downloads',
+    onPickedDir: (dir) => {
+      state.lastLocalDownloadDir = dir
+    },
+    pickManualDir: async ({ title, defaultValue, reason }) => {
+      const picked = await openLocalPathFallbackModal({
+        title,
+        mode: 'dir',
+        defaultValue,
+        reason,
+        confirmText: '确认并另存'
+      })
+      return picked?.paths[0] ?? null
+    }
+  })
+}
+
 export function openPromptModal(opts: {
   title: string
   label: string
@@ -455,10 +616,12 @@ export function openServerModal(
   backdrop.querySelector('[data-pick-key]')?.addEventListener('click', async () => {
     try {
       const res = await rpc('local.pickKeyFile')
+      const input = backdrop.querySelector<HTMLInputElement>('input[name="privateKeyPath"]')!
       if (!res.cancelled && res.path) {
-        backdrop.querySelector<HTMLInputElement>('input[name="privateKeyPath"]')!.value = res.path
-      } else if (res.error) {
-        showToast(res.error, 'warning')
+        input.value = res.path
+      } else if (res.error || res.fallbackRequired) {
+        input.focus()
+        showToast('系统文件选择框不可用，请直接在此输入私钥路径（例如 ~/.ssh/id_ed25519）', 'warning', 4600)
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1100,7 +1263,7 @@ export function openChmodModal(remotePath: string, currentMode: number): Promise
   })
 }
 
-export function openEditErrorModal(edit: EditSyncSession, actions: ModalActions): void {
+export function openEditErrorModal(edit: EditSyncSession, actions: ModalActions, state?: PanelState): void {
   const isPerm = edit.status === 'permission_denied'
   const { backdrop, close } = mountModal(`
     <div class="modal-header">
@@ -1139,7 +1302,8 @@ export function openEditErrorModal(edit: EditSyncSession, actions: ModalActions)
 
   backdrop.querySelector('[data-save-copy]')?.addEventListener('click', async () => {
     try {
-      await saveEditCopy(edit.editId)
+      if (state) await saveEditCopyWithFallback(state, edit.editId)
+      else await saveEditCopy(edit.editId)
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     }
@@ -1255,9 +1419,14 @@ export function openSettingsModal(state: PanelState, actions: ModalActions): voi
   backdrop.querySelector('[data-pick-dl-dir]')?.addEventListener('click', async () => {
     const res = await rpc('local.pickFolder', { title: '选择默认本地下载目录' }).catch(reportError)
     if (!res) return
-    if (res.error) showToast(res.error, 'error')
-    if (!res.cancelled && res.path) {
-      backdrop.querySelector<HTMLInputElement>('input[name="defaultDownloadDir"]')!.value = res.path
+    const input = backdrop.querySelector<HTMLInputElement>('input[name="defaultDownloadDir"]')!
+    if (res.error || res.fallbackRequired) {
+      input.focus()
+      if (!input.value.trim()) input.value = res.defaultDir || '~/Downloads'
+      input.select()
+      showToast('系统文件选择框不可用，请直接在此输入目录路径', 'warning', 4600)
+    } else if (!res.cancelled && res.path) {
+      input.value = res.path
     }
   })
 

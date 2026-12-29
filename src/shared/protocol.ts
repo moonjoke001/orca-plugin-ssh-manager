@@ -84,15 +84,19 @@ declare module 'orca' {
       output: { importedCount: number; skippedCount: number; servers: SshServerProfile[] }
     }
     'local.pickFiles': {
-      input: { multiple?: boolean; title?: string } | undefined
-      output: { cancelled: boolean; paths: string[]; error?: string }
+      input: { multiple?: boolean; title?: string; defaultDir?: string } | undefined
+      output: { cancelled: boolean; paths: string[]; error?: string; fallbackRequired?: boolean; defaultDir?: string }
     }
     'local.pickFolder': {
-      input: { title?: string } | undefined
-      output: { cancelled: boolean; path?: string; error?: string }
+      input: { title?: string; defaultDir?: string } | undefined
+      output: { cancelled: boolean; path?: string; error?: string; fallbackRequired?: boolean; defaultDir?: string }
     }
     'local.pickKeyFile': {
-      output: { cancelled: boolean; path?: string; error?: string }
+      output: { cancelled: boolean; path?: string; error?: string; fallbackRequired?: boolean; defaultDir?: string }
+    }
+    'local.validatePath': {
+      input: { path: string; kind: 'dir' | 'file' | 'filesOrFolders'; requireWritable?: boolean }
+      output: { ok: boolean; resolvedPath?: string; error?: string }
     }
 
     // Known Hosts
@@ -199,8 +203,15 @@ declare module 'orca' {
         isDirectory: boolean
         localDestDir?: string
         pickFolder?: boolean
+        requireExistingWritableDir?: boolean
       }
-      output: { cancelled?: boolean; task?: TransferTask }
+      output: {
+        cancelled?: boolean
+        needsManualPath?: boolean
+        defaultDir?: string
+        error?: string
+        task?: TransferTask
+      }
     }
 
     // Transfer Queue
@@ -230,8 +241,14 @@ declare module 'orca' {
       output: { ok: boolean; editorUsed: string; warning?: string }
     }
     'edit.saveLocalCopyTo': {
-      input: { editId: string; destDir?: string; pickFolder?: boolean }
-      output: { cancelled?: boolean; savedPath?: string }
+      input: { editId: string; destDir?: string; pickFolder?: boolean; requireExistingWritableDir?: boolean }
+      output: {
+        cancelled?: boolean
+        needsManualPath?: boolean
+        defaultDir?: string
+        error?: string
+        savedPath?: string
+      }
     }
     'edit.close': {
       input: { editId: string; deleteCache?: boolean }

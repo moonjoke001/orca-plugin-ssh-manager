@@ -13,15 +13,17 @@ import {
   openEditErrorModal,
   openGroupModal,
   openHostKeyModal,
+  openLocalPathFallbackModal,
   openMoveGroupModal,
   openPortForwardsModal,
   openPromptModal,
   openServerModal,
   openSettingsModal,
   openSshConfigImportModal,
+  saveEditCopyWithFallback,
   type ModalActions
 } from './modals.ts'
-import { onWorkerEvent, rpc, saveEditCopy, reportError, showToast } from './rpc.ts'
+import { onWorkerEvent, parentLocalDir, rpc, reportError, showToast } from './rpc.ts'
 import { applyBootstrap, createInitialState, type PanelState } from './state.ts'
 import { buildGroupTree, quickConnectGroups } from './group-tree.ts'
 import { TerminalManager } from './terminal.ts'
@@ -314,19 +316,37 @@ async function handleUploadFilesPicker(): Promise<void> {
   const { sftpSessionId: sessionId, sftpCwd: remoteDir } = state
   if (!sessionId) return
   try {
-    const picked = await rpc('local.pickFiles', { multiple: true, title: '选择要上传到远程服务器的文件' })
-    if (picked.error) {
-      // Fallback to HTML file input if native picker unavailable
-      document.getElementById('hidden-file-input')?.click()
+    const picked = await rpc('local.pickFiles', {
+      multiple: true,
+      title: '选择要上传到远程服务器的文件',
+      defaultDir: state.lastLocalUploadDir || undefined
+    })
+    let localPaths = picked.paths
+    if (picked.error || picked.fallbackRequired) {
+      const fallback = await openLocalPathFallbackModal({
+        title: '输入要上传的本地文件路径',
+        mode: 'files',
+        defaultValue: state.lastLocalUploadDir || '',
+        reason: picked.error,
+        confirmText: '开始上传',
+        allowBrowserPicker: true
+      })
+      if (!fallback) return
+      if (fallback.useBrowserPicker) {
+        document.getElementById('hidden-file-input')?.click()
+        return
+      }
+      localPaths = fallback.paths
+    } else if (picked.cancelled || localPaths.length === 0) {
       return
     }
-    if (picked.cancelled || picked.paths.length === 0) return
+    if (localPaths[0]) state.lastLocalUploadDir = parentLocalDir(localPaths[0])
     state.subPaneTab = 'transfers'
-    showToast(`开始上传 ${picked.paths.length} 个文件…`, 'info')
+    showToast(`开始上传 ${localPaths.length} 个文件…`, 'info')
     const { tasks } = await rpc('sftp.uploadLocalPaths', {
       sessionId,
       remoteDir,
-      localPaths: picked.paths
+      localPaths
     }, 120_000)
     const failed = tasks.filter(t => t.status === 'failed' || t.status === 'partial_error')
     if (failed.length) showToast(failed.length + ' 项上传异常，' + failed[0].error, 'error')
@@ -340,18 +360,36 @@ async function handleUploadFolderPicker(): Promise<void> {
   const { sftpSessionId: sessionId, sftpCwd: remoteDir } = state
   if (!sessionId) return
   try {
-    const picked = await rpc('local.pickFolder', { title: '选择要递归上传的本地文件夹' })
-    if (picked.error) {
-      document.getElementById('hidden-folder-input')?.click()
+    const picked = await rpc('local.pickFolder', {
+      title: '选择要递归上传的本地文件夹',
+      defaultDir: state.lastLocalUploadDir || undefined
+    })
+    let folderPath = picked.path
+    if (picked.error || picked.fallbackRequired) {
+      const fallback = await openLocalPathFallbackModal({
+        title: '输入要上传的本地文件夹路径',
+        mode: 'folder',
+        defaultValue: state.lastLocalUploadDir || '',
+        reason: picked.error,
+        confirmText: '开始上传',
+        allowBrowserPicker: true
+      })
+      if (!fallback) return
+      if (fallback.useBrowserPicker) {
+        document.getElementById('hidden-folder-input')?.click()
+        return
+      }
+      folderPath = fallback.paths[0]
+    } else if (picked.cancelled || !folderPath) {
       return
     }
-    if (picked.cancelled || !picked.path) return
+    state.lastLocalUploadDir = folderPath
     state.subPaneTab = 'transfers'
     showToast('正在递归上传文件夹…', 'info')
     const { tasks } = await rpc('sftp.uploadLocalPaths', {
       sessionId,
       remoteDir,
-      localPaths: [picked.path]
+      localPaths: [folderPath]
     }, 120_000)
     const failed = tasks.filter(t => t.status === 'failed' || t.status === 'partial_error')
     if (failed.length) showToast(failed.length + ' 项上传异常，' + failed[0].error, 'error')
@@ -362,20 +400,47 @@ async function handleUploadFolderPicker(): Promise<void> {
 }
 
 async function handleDownloadEntry(entry: SftpEntry, pickFolder = true): Promise<void> {
-  if (!state.sftpSessionId) return
+  const sessionId = state.sftpSessionId
+  if (!sessionId) return
   const isDirectory = entry.type === 'directory' || entry.linkTargetType === 'directory'
   try {
     state.subPaneTab = 'transfers'
-    const res = await rpc(
+    let res = await rpc(
       'sftp.downloadToLocal',
       {
-        sessionId: state.sftpSessionId,
+        sessionId,
         remotePath: entry.path,
         isDirectory,
         pickFolder
       },
       120_000
     )
+    if (res.needsManualPath) {
+      const fallback = await openLocalPathFallbackModal({
+        title: isDirectory ? '选择远程文件夹的本地保存目录' : '选择远程文件的本地保存目录',
+        mode: 'dir',
+        defaultValue: state.lastLocalDownloadDir || res.defaultDir || '~/Downloads',
+        reason: res.error,
+        confirmText: '开始下载'
+      })
+      const chosenDir = fallback?.paths[0]
+      if (!chosenDir) return
+      res = await rpc(
+        'sftp.downloadToLocal',
+        {
+          sessionId,
+          remotePath: entry.path,
+          isDirectory,
+          localDestDir: chosenDir,
+          pickFolder: false,
+          requireExistingWritableDir: true
+        },
+        120_000
+      )
+      if (res.task?.status === 'completed') state.lastLocalDownloadDir = chosenDir
+    } else if (res.task?.status === 'completed' && res.task.localPath) {
+      state.lastLocalDownloadDir = parentLocalDir(res.task.localPath)
+    }
     if (res.cancelled) return
     if (res.task?.status === 'completed') {
       showToast(`已下载到 ${res.task.localPath}`, 'success', 4200)
@@ -1390,7 +1455,7 @@ function bindSubPaneEvents(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('[data-ed-savecopy]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        await saveEditCopy(btn.dataset.edSavecopy!)
+        await saveEditCopyWithFallback(state, btn.dataset.edSavecopy!)
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), 'error')
       }
@@ -1399,7 +1464,7 @@ function bindSubPaneEvents(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('[data-ed-detail]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const edit = state.editSessions.find((e) => e.editId === btn.dataset.edDetail)
-      if (edit) openEditErrorModal(edit, modalActions)
+      if (edit) openEditErrorModal(edit, modalActions, state)
     })
   })
   container.querySelectorAll<HTMLButtonElement>('[data-ed-close]').forEach((btn) => {
@@ -1544,7 +1609,7 @@ function renderAlertStack(): void {
   host.querySelectorAll<HTMLButtonElement>('[data-al-save]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        await saveEditCopy(btn.dataset.alSave!)
+        await saveEditCopyWithFallback(state, btn.dataset.alSave!)
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), 'error')
       }
@@ -1553,7 +1618,7 @@ function renderAlertStack(): void {
   host.querySelectorAll<HTMLButtonElement>('[data-al-detail]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const edit = state.editSessions.find((e) => e.editId === btn.dataset.alDetail)
-      if (edit) openEditErrorModal(edit, modalActions)
+      if (edit) openEditErrorModal(edit, modalActions, state)
     })
   })
   host.querySelectorAll<HTMLButtonElement>('[data-al-dismiss]').forEach((btn) => {

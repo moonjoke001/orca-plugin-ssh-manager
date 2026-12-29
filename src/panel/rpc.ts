@@ -39,8 +39,42 @@ export function showToast(message: string, kind: 'info' | 'success' | 'warning' 
   }, durationMs)
 }
 
-export async function saveEditCopy(editId: string): Promise<void> {
-  const result = await rpc('edit.saveLocalCopyTo', { editId, pickFolder: true }, 120_000)
+export function parentLocalDir(localPath: string): string {
+  const trimmed = localPath.replace(/[\\/]+$/, '')
+  const sepIdx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  if (sepIdx < 0) return trimmed
+  if (sepIdx === 0) return '/'
+  if (sepIdx === 2 && /^[a-z]:/i.test(trimmed)) return trimmed.slice(0, 3)
+  return trimmed.slice(0, sepIdx)
+}
+
+export interface SaveEditCopyOptions {
+  defaultDir?: string
+  onPickedDir?: (dir: string) => void
+  pickManualDir?: (opts: { title: string; defaultValue: string; reason?: string }) => Promise<string | null>
+}
+
+export async function saveEditCopy(editId: string, options?: SaveEditCopyOptions): Promise<void> {
+  let result = await rpc('edit.saveLocalCopyTo', { editId, pickFolder: true }, 120_000)
+  if (result.needsManualPath) {
+    if (!options?.pickManualDir) {
+      throw new Error(result.error ? `选择本地目录失败：${result.error}` : '系统文件选择框不可用')
+    }
+    const chosen = await options.pickManualDir({
+      title: '选择本地副本另存目录',
+      defaultValue: options.defaultDir || result.defaultDir || '~/Downloads',
+      reason: result.error
+    })
+    if (!chosen) return
+    result = await rpc(
+      'edit.saveLocalCopyTo',
+      { editId, destDir: chosen, pickFolder: false, requireExistingWritableDir: true },
+      120_000
+    )
+    if (result.savedPath) options.onPickedDir?.(chosen)
+  } else if (result.savedPath) {
+    options?.onPickedDir?.(parentLocalDir(result.savedPath))
+  }
   if (result.savedPath) showToast('本地副本已另存到 ' + result.savedPath, 'success')
 }
 
