@@ -2,6 +2,7 @@ import {
   escapeHtml,
   formatBytes,
   formatDateTime,
+  isSystemOpenMediaFile,
   joinRemotePath,
   parentRemotePath
 } from '../shared/format.ts'
@@ -244,7 +245,32 @@ async function handleDoubleClickEntry(entry: SftpEntry): Promise<void> {
     await loadSftpDirectory(state.sftpSessionId, entry.path)
     return
   }
+  if (isSystemOpenMediaFile(entry.name)) {
+    await handleOpenRemoteMedia(entry)
+    return
+  }
   await handleOpenRemoteForEdit(entry.path, false)
+}
+
+async function handleOpenRemoteMedia(entry: SftpEntry, sessionId = state.sftpSessionId): Promise<void> {
+  if (!sessionId) return
+  showToast(`正在准备打开 ${entry.name}…`, 'info', 2200)
+  try {
+    const res = await rpc('media.openRemote', { sessionId, remotePath: entry.path }, 180_000)
+    if (res.navigatedDir) {
+      if (state.sftpSessionId === sessionId) await loadSftpDirectory(sessionId, res.navigatedDir)
+      return
+    }
+    showToast(
+      res.reusedCache
+        ? `已使用本地缓存打开 ${res.fileName || entry.name}（未开启回传监听）`
+        : `已下载并用系统默认程序打开 ${res.fileName || entry.name}（未开启回传监听）`,
+      'success',
+      4200
+    )
+  } catch (err) {
+    showToast(`打开媒体文件失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000)
+  }
 }
 
 async function handleOpenRemoteForEdit(remotePath: string, force: boolean, sessionId = state.sftpSessionId): Promise<void> {
@@ -1079,8 +1105,16 @@ function renderSftpTab(container: HTMLElement): void {
                 ? '<div class="empty-state">当前目录为空（可直接拖拽本地文件到此处上传）</div>'
                 : visibleEntries
                     .map(
-                      (entry) => `
-                    <div class="sftp-row ${state.sftpSelectedPath === entry.path ? 'selected' : ''}" data-entry-path="${escapeHtml(entry.path)}" title="双击：${entry.type === 'directory' || entry.linkTargetType === 'directory' ? '进入目录' : '下载并用本地编辑器打开（保存自动上传）'}">
+                      (entry) => {
+                        const isDir = entry.type === 'directory' || entry.linkTargetType === 'directory'
+                        const isMedia = !isDir && isSystemOpenMediaFile(entry.name)
+                        const dblTitle = isDir
+                          ? '进入目录'
+                          : isMedia
+                            ? '下载并用系统默认程序打开（不回传）'
+                            : '下载并用本地编辑器打开（保存自动上传）'
+                        return `
+                    <div class="sftp-row ${state.sftpSelectedPath === entry.path ? 'selected' : ''}" data-entry-path="${escapeHtml(entry.path)}" title="双击：${dblTitle}">
                       <span class="sftp-icon">${fileIcon(entry)}</span>
                       <div class="sftp-info">
                         <div class="sftp-name">${escapeHtml(entry.name)}</div>
@@ -1093,9 +1127,11 @@ function renderSftpTab(container: HTMLElement): void {
                       </div>
                       <div class="sftp-row-actions">
                         ${
-                          entry.type !== 'directory' && entry.linkTargetType !== 'directory'
-                            ? `<button class="btn btn-xs btn-primary" data-e-edit="${escapeHtml(entry.path)}" title="本地编辑并自动同步">编</button>`
-                            : ''
+                          isDir
+                            ? ''
+                            : isMedia
+                              ? `<button class="btn btn-xs btn-primary" data-e-media="${escapeHtml(entry.path)}" title="下载并用系统默认程序打开（不回传）">开</button>`
+                              : `<button class="btn btn-xs btn-primary" data-e-edit="${escapeHtml(entry.path)}" title="本地编辑并自动同步">编</button>`
                         }
                         <button class="btn btn-xs" data-e-dl="${escapeHtml(entry.path)}" title="下载到本地">下</button>
                         <button class="btn btn-xs" data-e-rename="${escapeHtml(entry.path)}" title="重命名">名</button>
@@ -1105,6 +1141,7 @@ function renderSftpTab(container: HTMLElement): void {
                       </div>
                     </div>
                   `
+                      }
                     )
                     .join('')
         }
@@ -1250,6 +1287,13 @@ function renderSftpTab(container: HTMLElement): void {
       void handleOpenRemoteForEdit(btn.dataset.eEdit!, false)
     })
   })
+  container.querySelectorAll<HTMLButtonElement>('[data-e-media]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      const entry = byPath.get(btn.dataset.eMedia!)
+      if (entry) void handleOpenRemoteMedia(entry)
+    })
+  })
   container.querySelectorAll<HTMLButtonElement>('[data-e-dl]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation()
@@ -1389,8 +1433,9 @@ function renderSubPaneHtml(): string {
                               : tr.status === 'completed'
                                 ? 100
                                 : 0
+                          const canOpenLocal = tr.direction === 'download' && tr.status === 'completed' && Boolean(tr.localPath)
                           return `
-                            <div class="transfer-card">
+                            <div class="transfer-card"${canOpenLocal ? ` data-tr-card-open="${escapeHtml(tr.transferId)}" style="cursor:pointer" title="双击用系统默认程序打开"` : ''}>
                               <div class="transfer-card-head">
                                 <span class="sync-file">${tr.direction === 'upload' ? '⬆' : '⬇'} ${escapeHtml(tr.name)}</span>
                                 <span class="badge ${st.cls}">${st.text}</span>
@@ -1406,6 +1451,7 @@ function renderSubPaneHtml(): string {
                                   : ''
                               }
                               <div class="sync-actions">
+                                ${canOpenLocal ? `<button class="btn btn-xs btn-primary" data-tr-open="${escapeHtml(tr.transferId)}">打开</button><button class="btn btn-xs" data-tr-reveal="${escapeHtml(tr.transferId)}">目录</button>` : ''}
                                 ${tr.status === 'running' ? `<button class="btn btn-xs btn-danger" data-tr-cancel="${escapeHtml(tr.transferId)}">取消</button>` : ''}
                                 ${tr.localPath !== '(浏览器拖拽/选择)' && (tr.status === 'failed' || tr.status === 'partial_error' || tr.status === 'cancelled') ? `<button class="btn btn-xs btn-primary" data-tr-retry="${escapeHtml(tr.transferId)}">重试</button>` : ''}
                               </div>
@@ -1479,6 +1525,31 @@ function bindSubPaneEvents(container: HTMLElement): void {
   })
 
   // Transfer actions
+  const openTransferLocal = async (transferId: string, revealInFolder: boolean) => {
+    try {
+      await rpc('transfer.openLocal', { transferId, revealInFolder })
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error', 5000)
+    }
+  }
+  container.querySelectorAll<HTMLElement>('[data-tr-card-open]').forEach((card) => {
+    card.addEventListener('dblclick', (e) => {
+      if ((e.target as HTMLElement).closest('button')) return
+      void openTransferLocal(card.dataset.trCardOpen!, false)
+    })
+  })
+  container.querySelectorAll<HTMLButtonElement>('[data-tr-open]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void openTransferLocal(btn.dataset.trOpen!, false)
+    })
+  })
+  container.querySelectorAll<HTMLButtonElement>('[data-tr-reveal]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void openTransferLocal(btn.dataset.trReveal!, true)
+    })
+  })
   container.querySelectorAll<HTMLButtonElement>('[data-tr-cancel]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       await rpc('transfer.cancel', { transferId: btn.dataset.trCancel! }).catch(reportError)

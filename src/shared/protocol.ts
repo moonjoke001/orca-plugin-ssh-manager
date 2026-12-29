@@ -226,6 +226,22 @@ declare module 'orca' {
     'transfer.clearFinished': {
       output: { transfers: TransferTask[] }
     }
+    'transfer.openLocal': {
+      input: { transferId: string; revealInFolder?: boolean }
+      output: { ok: boolean; openedPath: string; opener: string }
+    }
+
+    // Remote Media/Document Open via OS Default App (no edit-sync watcher)
+    'media.openRemote': {
+      input: { sessionId: string; remotePath: string }
+      output: {
+        navigatedDir?: string
+        localPath?: string
+        fileName?: string
+        reusedCache?: boolean
+        opener?: string
+      }
+    }
 
     // Remote File Double-Click Edit & Auto-Upload Sync
     'edit.openRemote': {

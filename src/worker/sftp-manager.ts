@@ -297,6 +297,11 @@ export class SftpManager {
       .sort((a, b) => b.startedAt - a.startedAt)
   }
 
+  getTransfer(transferId: string): TransferTask | undefined {
+    const rec = this.transfers.get(transferId)
+    return rec ? { ...rec.task, failedFiles: [...rec.task.failedFiles] } : undefined
+  }
+
   clearFinishedTransfers(): TransferTask[] {
     for (const [id, rec] of this.transfers.entries()) {
       if (rec.task.status !== 'running' && rec.task.status !== 'queued') {

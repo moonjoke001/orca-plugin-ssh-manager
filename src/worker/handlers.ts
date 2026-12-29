@@ -1,18 +1,21 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import { toJson } from '../shared/format.ts'
+import { basenameRemotePath, isSystemOpenMediaFile, normalizeRemotePath, toJson } from '../shared/format.ts'
 import type { BootstrapState, PortForwardConfig, SshServerInput } from '../shared/types.ts'
 import { EditSyncManager, type EditSyncOptions } from './edit-sync.ts'
 import {
   defaultDownloadDirectory,
   defaultLocalDialogAdapter,
   expandLocalPath,
+  openPathWithSystemApp,
   validateLocalPathInput,
   type LocalDialogAdapter
 } from './local-dialogs.ts'
+import { checkName, localDirectory } from './local-files.ts'
 import { SftpManager } from './sftp-manager.ts'
 import { scanLocalSshConfig } from './ssh-config-parser.ts'
 import { SshSessionManager, type SshManagerOptions } from './ssh-manager.ts'
@@ -30,6 +33,7 @@ export interface RegisterWorkerDeps {
   dialogs?: LocalDialogAdapter
   sshOptions?: SshManagerOptions
   editSyncOptions?: EditSyncOptions
+  mediaCacheRootDir?: string
 }
 
 export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorkerDeps = {}): WorkerRuntime {
@@ -38,6 +42,8 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
   const ssh = new SshSessionManager(orca, store, deps.sshOptions)
   const sftp = new SftpManager(orca, ssh)
   const editSync = new EditSyncManager(orca, store, ssh, sftp, dialogs, deps.editSyncOptions)
+  const mediaCacheRootDir = deps.mediaCacheRootDir ?? path.join(os.homedir(), '.orca-ssh-manager', 'media-cache')
+  const openingMedia = new Map<string, Promise<PluginRequestOutput<'media.openRemote'>>>()
 
   ssh.onSessionEnd = id => {
     editSync.pauseSession(id)
@@ -373,6 +379,104 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, deps: RegisterWorker
   handle('transfer.clearFinished', async () => ({
     transfers: sftp.clearFinishedTransfers()
   }))
+  handle('transfer.openLocal', async ({ transferId, revealInFolder }) => {
+    const task = sftp.getTransfer(transferId)
+    if (!task) throw new Error('传输记录不存在或已清理')
+    if (task.direction !== 'download') throw new Error('仅下载任务支持打开本地文件或目录')
+    if (task.status !== 'completed') throw new Error('传输尚未完成，无法打开')
+    if (!task.localPath) throw new Error('缺少本地保存路径')
+    const target = revealInFolder ? path.dirname(task.localPath) : task.localPath
+    const kind = revealInFolder ? 'folder' : task.kind === 'folder' ? 'folder' : 'file'
+    const used = dialogs.openWithSystem
+      ? await dialogs.openWithSystem(target, kind)
+      : await openPathWithSystemApp(target, kind)
+    return { ok: true, openedPath: used.resolvedPath, opener: used.command }
+  })
+
+  // ---- Remote Media/Document Open via OS Default App (zero edit-sync watch) ----
+  async function openRemoteMediaFile(sessionId: string, rawRemotePath: string): Promise<PluginRequestOutput<'media.openRemote'>> {
+    const liveSession = ssh.getSession(sessionId)
+    if (!liveSession || liveSession.info.status !== 'connected') {
+      throw new Error('SSH 会话未连接，无法打开远程媒体文件')
+    }
+    const normalizedRemote = normalizeRemotePath(rawRemotePath)
+    const { stats } = await sftp.statEntry(sessionId, normalizedRemote)
+    if (stats.isDirectory()) return { navigatedDir: normalizedRemote }
+    if (!stats.isFile()) throw new Error('仅支持打开普通媒体文件')
+
+    const fileName = checkName(basenameRemotePath(normalizedRemote))
+    if (!isSystemOpenMediaFile(fileName)) {
+      throw new Error('该文件类型不支持直接调用系统媒体程序打开')
+    }
+    if (!Number.isSafeInteger(stats.size) || stats.size < 0 || stats.size > 2 * 1024 * 1024 * 1024) {
+      throw new Error('文件大小异常或超过 2 GB，请改用直接下载')
+    }
+
+    const pathHash = createHash('sha256').update(normalizedRemote).digest('hex').slice(0, 16)
+    const cacheDir = await localDirectory(mediaCacheRootDir, checkName(liveSession.info.serverId), pathHash)
+    const localPath = path.join(cacheDir, fileName)
+    const metaPath = path.join(cacheDir, '.meta.json')
+    const remoteMtimeMs = Math.round((stats.mtime || 0) * 1000)
+
+    let reusedCache = false
+    const existingLocal = await lstat(localPath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err
+      return undefined
+    })
+    if (existingLocal && (!existingLocal.isFile() || existingLocal.nlink !== 1)) {
+      throw new Error('缓存路径包含符号链接或非独立文件，已停止打开')
+    }
+    if (existingLocal && existingLocal.size === stats.size && remoteMtimeMs > 0) {
+      try {
+        const metaStat = await lstat(metaPath)
+        if (metaStat.isFile() && metaStat.nlink === 1) {
+          const meta = JSON.parse(await readFile(metaPath, 'utf8')) as {
+            remotePath?: string
+            size?: number
+            mtimeMs?: number
+          }
+          if (meta.remotePath === normalizedRemote && meta.size === stats.size && meta.mtimeMs === remoteMtimeMs) {
+            reusedCache = true
+          }
+        }
+      } catch {
+        // Re-download when cache metadata is missing or unreadable.
+      }
+    }
+
+    if (!reusedCache) {
+      await sftp.downloadToExactPath(sessionId, normalizedRemote, localPath, stats.size)
+      const metaTmp = path.join(cacheDir, `.meta-${randomUUID()}.tmp`)
+      try {
+        await writeFile(
+          metaTmp,
+          JSON.stringify({ remotePath: normalizedRemote, size: stats.size, mtimeMs: remoteMtimeMs }),
+          { mode: 0o600 }
+        )
+        await rename(metaTmp, metaPath)
+      } finally {
+        await rm(metaTmp, { force: true })
+      }
+    }
+
+    const used = dialogs.openWithSystem
+      ? await dialogs.openWithSystem(localPath, 'file')
+      : await openPathWithSystemApp(localPath, 'file')
+    return { localPath, fileName, reusedCache, opener: used.command }
+  }
+
+  handle('media.openRemote', async ({ sessionId, remotePath }) => {
+    const key = JSON.stringify([ssh.getSession(sessionId)?.info.serverId, normalizeRemotePath(remotePath)])
+    const pending = openingMedia.get(key)
+    if (pending) return pending
+    const task = openRemoteMediaFile(sessionId, remotePath)
+    openingMedia.set(key, task)
+    try {
+      return await task
+    } finally {
+      openingMedia.delete(key)
+    }
+  })
 
   // ---- Remote Double-Click Edit & Auto-Upload Sync ----
   handle('edit.openRemote', async ({ sessionId, remotePath, force }) =>

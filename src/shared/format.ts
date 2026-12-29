@@ -102,6 +102,15 @@ export function escapeHtml(str: string): string {
     .replace(/'/g, '&#39;')
 }
 
+const SYSTEM_MEDIA_EXT_RE =
+  /\.(?:mp4|mov|mkv|webm|avi|m4v|mp3|wav|m4a|ogg|flac|png|jpg|jpeg|webp|gif|pdf)$/i
+
+/** Returns true for media/PDF files that should open in the OS default app instead of a text editor. */
+export function isSystemOpenMediaFile(fileName: string): boolean {
+  const base = fileName.split(/[\\/]/).pop() || ''
+  return SYSTEM_MEDIA_EXT_RE.test(base)
+}
+
 /** Ensures plain JSON compatibility (strips undefined object properties before Orca storage/IPC). */
 export function toJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T

@@ -45,6 +45,7 @@ export interface LocalDialogAdapter {
     editorMode: EditorMode
     customEditorCommand?: string
   }): Promise<{ editorUsed: string; warning?: string }>
+  openWithSystem?(localPath: string, kind?: 'file' | 'folder' | 'any'): Promise<{ command: string; resolvedPath: string }>
 }
 
 export interface LinuxDisplayProbeDeps {
@@ -173,6 +174,72 @@ export function resolveLinuxGuiEnv(
   deps: LinuxDisplayProbeDeps = {}
 ): NodeJS.ProcessEnv {
   return buildLinuxGuiEnvCandidates(baseEnv, deps)[0].env
+}
+
+export const resolveGuiEnv = resolveLinuxGuiEnv
+
+export function buildSystemOpenCommand(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform
+): { command: string; args: string[] } {
+  if (platform === 'darwin') return { command: '/usr/bin/open', args: [targetPath] }
+  if (platform === 'linux') return { command: 'xdg-open', args: [targetPath] }
+  if (platform === 'win32') return { command: 'explorer.exe', args: [targetPath] }
+  throw new Error('当前系统不支持调用默认程序打开本地文件或目录')
+}
+
+export interface SystemOpenDeps {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  probeDeps?: LinuxDisplayProbeDeps
+  spawn?: (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<void>
+}
+
+export async function openPathWithSystemApp(
+  targetPath: string,
+  kind: 'file' | 'folder' | 'any' = 'any',
+  deps: SystemOpenDeps = {}
+): Promise<{ command: string; args: string[]; resolvedPath: string }> {
+  if (!targetPath || !targetPath.trim()) throw new Error('本地路径不能为空')
+  if (/[\0\r\n]/.test(targetPath)) throw new Error('本地路径包含非法字符')
+  const expanded = expandLocalPath(targetPath)
+  if (!path.isAbsolute(expanded)) throw new Error('本地路径必须为绝对路径')
+  const resolvedPath = path.resolve(expanded)
+
+  let st
+  try {
+    st = await lstat(resolvedPath)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') throw new Error(`本地${kind === 'folder' ? '目录' : '文件'}不存在：${resolvedPath}`)
+    if (code === 'EACCES' || code === 'EPERM') throw new Error(`无权访问本地路径：${resolvedPath}`)
+    throw new Error(`无法访问本地路径：${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`拒绝通过符号链接打开本地路径：${resolvedPath}`)
+  }
+  if (kind === 'file' && !st.isFile()) {
+    throw new Error(`目标不是普通文件：${resolvedPath}`)
+  }
+  if (kind === 'folder' && !st.isDirectory()) {
+    throw new Error(`目标不是目录：${resolvedPath}`)
+  }
+
+  const platform = deps.platform ?? process.platform
+  const { command, args } = buildSystemOpenCommand(resolvedPath, platform)
+  const baseEnv = deps.env ?? process.env
+  const env = platform === 'linux' ? resolveLinuxGuiEnv(baseEnv, deps.probeDeps) : baseEnv
+  const launcher = deps.spawn ?? ((cmd, cmdArgs, cmdEnv) => spawnDetached(cmd, cmdArgs, cmdEnv))
+  try {
+    await launcher(command, args, env)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      throw new Error(`未找到系统打开程序 ${command}，请确认已安装对应工具（Linux 需 xdg-utils）`)
+    }
+    throw new Error(`调用 ${command} 打开失败：${err instanceof Error ? err.message : String(err)}`)
+  }
+  return { command, args, resolvedPath }
 }
 
 export type ExecFileRunner = (
@@ -354,13 +421,13 @@ export function splitCommandLine(cmd: string): string[] {
   return args
 }
 
-function spawnDetached(command: string, args: string[]): Promise<void> {
+function spawnDetached(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<void> {
   return new Promise((resolve, reject) => {
     try {
       const child = spawn(command, args, {
         detached: true,
         stdio: 'ignore',
-        env: process.platform === 'linux' ? resolveLinuxGuiEnv(process.env) : process.env
+        env: env ?? (process.platform === 'linux' ? resolveLinuxGuiEnv(process.env) : process.env)
       })
       let settled = false
       child.once('error', (err) => {
@@ -636,5 +703,10 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     const editorUsed = await openWithSystemDefault(localPath)
     return { editorUsed }
+  },
+
+  async openWithSystem(localPath, kind = 'any') {
+    const res = await openPathWithSystemApp(localPath, kind)
+    return { command: res.command, resolvedPath: res.resolvedPath }
   }
 }
