@@ -1,80 +1,82 @@
-# SSH 管理 (`ssh-manager`)
+# SSH 管理 (`ssh-manager`) — 维护增强版
 
-在 Orca IDE 中管理多组 SSH 主机，使用交互式终端和 SFTP 文件管理。双击远程文件可在本地编辑，保存后自动上传。适用于 Orca 1.4.291 及以上版本，界面语言为简体中文。
+> 本项目基于原作者 [chimf/orca-plugin-ssh-manager](https://github.com/chimf/orca-plugin-ssh-manager)（MIT License）维护增强，完整保留原 [LICENSE](LICENSE) 与原作者版权声明；不对上游仓库发起修改或提交外部 PR。
 
-![主机分组与快速连接，使用示例数据](screenshots/workspace.png)
+在 Orca IDE（1.4.291 及以上版本）中管理多组 SSH 主机、交互式终端与 SFTP 文件管理，并保留普通文本文件双击编辑保存自动回传能力。界面语言为简体中文。
 
-## 快速开始
+![主机分组与快速连接（示例数据）](screenshots/workspace.png)
 
-1. 在 Orca 的插件市场搜索「SSH 管理」，核对发布者及权限后安装。也可通过 `orca plugin install chimf/orca-plugin-ssh-manager@v1.0.0 --json` 检查版本及审批要求。
-2. 打开「SSH 管理」面板，新建主机或导入本机 SSH 配置。可以先保存配置，稍后再测试连接。
-3. 双击主机或在「快速连接」中选择分组并连接。首次连接时，请先通过可信渠道核对服务器指纹。
-4. 在「文件管理」中双击普通文本文件即可编辑。保存会写回远端，未上传成功时请保留本地副本。
+## 本分支新增修复与功能
 
-插件使用本机 Node.js 工作进程（`trusted-worker`），可按当前用户权限读取 SSH 配置和密钥文件、连接指定主机、启动编辑器并读写传输文件。插件申请自己的存储、密钥和设置权限，以及通知、工作区读写和终端操作权限。请仅安装你信任的版本。
+相比上游 `v1.0.0`（`ac1dd00`），本分支在**零新增权限**（`orca-plugin.json` 与原版完全一致）的前提下新增以下两项改进：
 
-![文件管理与交互式终端，使用示例数据](screenshots/files.png)
+1. **Linux 图形环境自动探测与无弹窗路径输入兜底**
+   - 当插件 worker 运行在精简白名单环境（保留 `XDG_RUNTIME_DIR`，缺失 `DISPLAY`/`WAYLAND_DISPLAY`）时，仅在缺变量情况下自动探测直属 `/run/user/<uid>/wayland-*`（忽略嵌套 headless 子目录）与 `/tmp/.X11-unix/X*`，优先使用真实桌面 Wayland socket，避免误连 headless `X0`。
+   - 原生选择器按 `zenity` → `kdialog` 顺序回退，准确区分「用户取消」与「无法连接显示/工具缺失」。
+   - 当图形弹窗仍不可用时，不再报错中断：下载、编辑副本另存、上传文件/文件夹自动回退到**面板内联路径输入弹窗**（下载默认预填 `~/Downloads` 或上次成功目录，提交前校验绝对/`~/` 路径、存在、非符号链接且可写；上传支持每行一个路径或一键改用浏览器选择；私钥与设置页按钮回退聚焦输入框提示）。
 
-## 核心功能
+2. **媒体/PDF 双击系统默认程序打开与下载队列快捷操作**
+   - 文件列表双击以下 **17 种** 扩展名（大小写不敏感）或点击「开」按钮时，改走系统默认程序打开，不进入文本编辑器，也不挂载自动回传监听：
+     - 视频：`.mp4` `.mov` `.mkv` `.webm` `.avi` `.m4v`
+     - 音频：`.mp3` `.wav` `.m4a` `.ogg` `.flac`
+     - 图片：`.png` `.jpg` `.jpeg` `.webp` `.gif`
+     - 文档：`.pdf`
+   - 文件按 `serverId` 与路径哈希隔离缓存至 `~/.orca-ssh-manager/media-cache/`，远端 `size + mtime` 未变化时直接复用缓存；统一使用 `spawn` 参数数组（Linux `xdg-open` 复用 GUI 环境探测并 `detached`/`unref`、macOS `/usr/bin/open`、Windows `explorer.exe`），严禁 shell 拼接命令，拒绝符号链接并防路径穿越。
+   - **传输队列**中已完成的下载任务支持**双击条目**或点击「**打开**」「**目录**」按钮，由 worker 按 `transferId` 查表校验本地文件/目录存在且非符号链接后再调起系统程序。
 
-1. **服务器分组与主流 SSH 客户端能力**
-   - 多级嵌套分组树（新建、重命名、折叠/展开、删除自动迁移主机）、未分组视图、常用收藏置顶、标签筛选与实时搜索。
-   - 「全部展开」和「全部收起」会保存所有层级的状态，包括筛选隐藏的分组。搜索中单独折叠分组只影响当前结果。
-   - 完整支持 4 种认证方式：**账号密码**、**私钥证书**（本机文件路径选择或粘贴 PEM/OpenSSH 私钥正文，支持 Passphrase 加密私钥）、**SSH Agent**（`SSH_AUTH_SOCK` / Agent Forwarding）、**Keyboard-Interactive / MFA (2FA)** 交互式验证码弹窗。
-   - **跳板机（Jump Host / Bastion）**：支持选择任意已配置服务器作为跳板机转发连接（含多级跳板与循环检测）。
-   - **导入本机 `~/.ssh/config`**：一键扫描通配符默认配置、`HostName`、`Port`、`User`、`IdentityFile`、`ProxyJump`、`LocalForward`，勾选批量导入并自动关联跳板机。请将多跳配置写成逐层引用的别名。无法解析的跳板会阻止导入，`Match` 条件块会跳过。
-   - **连接测试（Test Connection）**：返回实时延迟、主机指纹与精确中文失败原因诊断。
-   - **主机密钥指纹校验（Known Hosts）**：首次连接确认 + 已知主机指纹变更安全告警（防 MITM）。
-   - **KeepAlive 心跳与断线重连**、**端口转发**（本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D`）。
-   - **凭据安全隔离**：所有密码、私钥正文与 Passphrase 仅通过 Orca `secrets:own` 加密存储，绝不以明文存入 `storage` 或日志。
+![文件管理与交互式终端（示例数据）](screenshots/files.png)
 
-2. **右侧交互式 SSH 终端**
-   - 内嵌本地打包的 `xterm.js` + `@xterm/addon-fit`，支持多会话标签页、自适应尺寸 resize、自适应输出节流（避免高频输出触达 IPC 速率限制）、64 KiB 滚动回放缓存、右键复制/粘贴、清屏、断开/重连，以及一键在 Orca 原生终端打开对应 SSH 命令。
-   - 自动适配 Orca 深色 / 浅色主题变量与等宽字体。
+## 原有功能概览
 
-3. **左侧「文件管理」（通过 SFTP 上传与下载文件和目录）**
-   - 路径面包屑、手动路径跳转、主目录/根目录/返回上级、刷新、显示/隐藏点文件、目录过滤、权限（`rwxr-xr-x`）/大小/所有者/修改时间展示。
-   - 新建文件、新建文件夹、重命名、递归删除（二次确认）、可视化 `chmod` 权限矩阵、复制远程路径。
-   - **直接上传与下载**：支持单文件/多文件上传、**本地整个文件夹递归上传**、拖拽上传、单文件下载与**远程整个文件夹递归下载**（保留目录结构），提供传输队列进度、取消、失败文件明细与一键重试。
+- **SSH 主机与分组管理**：多级分组树、搜索与标签筛选、收藏置顶、导入本机 `~/.ssh/config`、密码/私钥/SSH Agent/MFA 四种认证、跳板机、主机指纹校验（Known Hosts）、端口转发（`-L`/`-R`/`-D`）、KeepAlive 与重连；凭据仅通过 Orca `secrets:own` 加密存储。
+- **交互式 SSH 终端**：内嵌本地打包的 `xterm.js`，支持多会话标签页、自动主题适配、滚动回放与一键在 Orca 原生终端打开。
+- **SFTP 文件管理**：面包屑与手动跳转、隐藏文件切换、新建/重命名/删除/权限修改、单文件及整文件夹递归上传/下载、拖拽上传与传输队列。
+- **普通文本双击编辑自动回传**：下载至隔离缓存并用 Orca 内置或外部编辑器打开，兼容原子保存监听自动上传；遇权限不足或断线时保留本地副本并提供重试与另存。
 
-4. **双击左侧文件 → 下载到本地 → 本地编辑器打开 → 保存自动上传回服务器**
-   - 双击目录自动进入，符号链接自动解析目标类型，超过阈值（默认 10 MB，可在设置中调整）的文件先弹出确认。超过 500 MB 的文件和检测到的二进制文件请直接下载。
-   - 按服务器、路径哈希和独立会话目录隔离缓存，默认使用 Orca 内置编辑器（`editor.open`）打开（工作区内自动写入 `.git/info/exclude` 避免污染 Git 状态），同时可在设置中切换系统默认编辑器、VS Code、Cursor 或自定义外部编辑器命令。自定义编辑器应填写程序和参数，将 `{path}` 作为独立参数。系统模式在 macOS 使用默认文本编辑器，在 Windows 使用记事本，在 Linux 查找常用文本编辑器。
-   - 监听缓存目录父目录 + 防抖 + SHA-256 内容比对，完整兼容现代编辑器的**原子保存（临时文件 + rename 覆盖）**。
-   - **权限不足与上传失败兜底**：精确识别 SFTP `PERMISSION_DENIED`（code 3）与 `EACCES`/`EPERM` 以及断线/磁盘满/超时错误，在顶部显著告警条、活动编辑卡片及 Orca 桌面通知中明确提示，**绝不删除本地已保存副本**，并提供「重试上传」「另存本地副本」「打开本地」「错误详情」操作。
-   - SSH 断开即暂停监听，重连原账号和主机后可点击「重试上传」。停止监听会保留缓存，请在确认无需恢复后自行清理。默认缓存位于当前工作区的 `.orca-ssh-cache/` 或 `~/.orca-ssh-manager/edit-cache/`，另存副本时请选择没有同名文件的目录。
-   - 原生终端使用系统 OpenSSH 自己的身份文件和 known_hosts。插件不会把保存的密码或私钥正文拼到命令里。
+## 权限说明
 
-## 开发、构建与测试
+插件以 `trusted-worker` 模式运行，**无任何额外权限申请**，与上游原版 `chimf.ssh-manager` 1.0.0 权限清单完全一致：`storage:own`、`secrets:own`、`settings:own`、`notifications:show`、`workspace:read`、`workspace:write`、`terminal:send`。
+
+## 本地加载、构建测试与回滚
+
+将 `<repo-path>` 替换为本仓库在本地的绝对路径：
 
 ```bash
-# 安装开发依赖并打包 dist/worker.mjs、dist/ssh2-runtime.mjs、panel/app.js、panel/xterm.css
-npm ci
+# 1. 校验并查看审批指纹（不自动授权）
+orca plugin validate <repo-path> --json
+orca plugin dev load <repo-path> --json
+
+# 2. 核对权限清单无误后，使用 Orca 返回的指纹审批加载（开发键为 local.ssh-manager）
+orca plugin dev load <repo-path> --json --approve <fingerprint>
+
+# 3. 后续零新增权限修改可免重审热重载
+orca plugin dev reload <repo-path> --json
+```
+
+提示：本地开发目录加载的插件键为 `local.ssh-manager`，与市场原版 `chimf.ssh-manager` 彼此独立且共用快捷键 `Mod+Shift+S`，建议验收时仅启用其一（可在 Orca 或通过 `orca plugin disable chimf.ssh-manager` 停用原版）。
+
+### 开发构建与测试
+
+```bash
+cd <repo-path>
+npm ci --ignore-scripts
 orca plugin types . --json
 npm run typecheck
-
-# 完成打包后移除 node_modules，避免依赖中的符号链接进入插件
 npm run build:clean
-
-# 全量单元测试 + Mock SSH/SFTP 端到端集成测试
-orca plugin test . --json
-
-# 校验插件清单、能力声明与运行检查
 orca plugin validate . --json
-orca plugin check . --json
 orca plugin inspect . --json
+orca plugin test . --json
 ```
 
-## 安装与审批（由用户本人确认）
-
-在当前插件目录下执行以下命令查看权限审批指纹并按提示完成安装：
+### 回滚 / 切回市场原版
 
 ```bash
-orca plugin install . --json
-# 核对输出的权限清单无误后，使用 Orca 返回的指纹完成审批安装：
-# orca plugin install . --approve <fingerprint> --json
+# 卸载本地开发版并恢复市场原版
+orca plugin dev unload <repo-path>
+orca plugin enable chimf.ssh-manager
 ```
 
-## 许可
+## 许可与致谢
 
-本项目采用 [MIT 许可](LICENSE)。打包依赖的许可见 [第三方软件声明](THIRD-PARTY-NOTICES.txt)。
+- 上游原项目：[chimf/orca-plugin-ssh-manager](https://github.com/chimf/orca-plugin-ssh-manager)（Copyright (c) 2026 SSH Manager contributors）
+- 本仓库遵循 [MIT License](LICENSE) 发布；打包依赖许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
